@@ -43,7 +43,7 @@ public final class MouseNavigationService extends AccessibilityService {
     private void updateRestScreen() {
         Store store = Store.get(this);
         String reason = store.blockedReason("");
-        if (reason.isEmpty()) {
+        if (reason.isEmpty() || playbackActive) {
             if (restScreen != null) { windows.removeView(restScreen); restScreen = null; restMessage = null; }
             if (navigation != null) navigation.setVisibility(playbackActive ? View.GONE : View.VISIBLE);
             return;

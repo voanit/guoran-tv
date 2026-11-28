@@ -17,6 +17,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.provider.OpenableColumns;
@@ -59,6 +60,11 @@ public final class MainActivity extends Activity {
     private JSONObject driveListing;
     private JSONObject playingCourse;
     private JSONObject playingResource;
+    private JSONObject restCourse;
+    private JSONObject restResource;
+    private int restPosition;
+    private boolean restCompleted;
+    private TextView restCountdown;
     private String drivePath = "";
     private String driveFocusTag = "";
     private String driveError = "";
@@ -133,9 +139,12 @@ public final class MainActivity extends Activity {
                 }
                 if (video != null && !store.canWatch(child)) {
                     String reason = store.blockedReason(child);
-                    leavePlayer();
-                    toast(reason);
+                    if (!waitForRest(playingResource, playingCourse, false)) {
+                        leavePlayer();
+                        toast(reason);
+                    }
                 }
+                if (restResource != null) updateRestPlayback();
                 if (++elapsedTicks % 2 == 0) {
                     int revision = store.revision();
                     if (revision != observedRevision) {
@@ -194,9 +203,10 @@ public final class MainActivity extends Activity {
         handler.removeCallbacks(pulse);
         if (autoplayPending) {
             driveRequest++; driveLoading = false; autoplayPending = false;
+            MouseNavigationService.setPlaybackActive(false);
         }
         // Home 或外部应用离开时立即停止内置视频，保留断点，不在后台计时。
-        if (video != null) {
+        if (video != null || restResource != null) {
             stopVideo();
             page = driveCourse == null ? "home" : "drive";
         }
@@ -254,6 +264,7 @@ public final class MainActivity extends Activity {
 
     private void render() {
         if (video != null) return;
+        if (restResource != null) { renderRest(); return; }
         if ("drive".equals(page) && driveCourse != null) { renderDrive(); return; }
         View current = getCurrentFocus();
         if (current != null && current.getTag() instanceof String && !String.valueOf(current.getTag()).startsWith("player-")
@@ -857,6 +868,7 @@ public final class MainActivity extends Activity {
         if (!BaiduDrive.within(path, courseRoot)) { toast("只能浏览这份课程的目录"); return; }
         final int request = ++driveRequest;
         autoplayPending = false;
+        MouseNavigationService.setPlaybackActive(false);
         if (!path.equals(drivePath) || start != driveStart) driveFocusTag = "";
         drivePath = path; driveStart = start; driveLoading = true; driveError = ""; render();
         driveWorker.execute(() -> {
@@ -978,7 +990,15 @@ public final class MainActivity extends Activity {
     }
 
     private void playDriveFile(final JSONObject selected) {
-        if (!store.canWatch(child)) { toast(store.blockedReason(child)); return; }
+        playDriveFile(selected, -1);
+    }
+
+    private void playDriveFile(final JSONObject selected, final int resumePosition) {
+        if (!store.canWatch(child)) {
+            autoplayPending = false;
+            MouseNavigationService.setPlaybackActive(false);
+            toast(store.blockedReason(child)); return;
+        }
         if (!driveCourseAvailable()) { exitDrive(); toast("家长更新了课程，请从首页重新打开"); return; }
         final JSONObject course = driveCourse;
         final int request = ++driveRequest; driveLoading = true; driveError = ""; render();
@@ -991,15 +1011,20 @@ public final class MainActivity extends Activity {
             handler.post(() -> {
                 if (request != driveRequest || isFinishing() || driveCourse != course) return;
                 driveLoading = false; autoplayPending = false;
+                MouseNavigationService.setPlaybackActive(false);
                 if (!message.isEmpty()) { render(); toast(message); return; }
                 if (!driveCourseAvailable()) { exitDrive(); toast("家长更新了课程，请从首页重新打开"); return; }
-                if (!foreground || !store.canWatch(child)) { baidu.closeStreams(); render(); return; }
+                if (!foreground) { baidu.closeStreams(); render(); return; }
                 try {
                     JSONObject resource = new JSONObject().put("id", "baidu-" + selected.optString("fsId"))
                             .put("title", selected.optString("name")).put("url", source)
                             .put("baidu", new JSONObject().put("fsId", selected.optString("fsId")).put("path", selected.optString("path"))
                                     .put("isDir", false).put("category", 1).put("name", selected.optString("name")));
-                    playVideo(resource, course);
+                    if (!store.canWatch(child)) {
+                        if (!waitForRest(resource, course, false)) { baidu.closeStreams(); render(); }
+                        return;
+                    }
+                    playVideo(resource, course, resumePosition);
                 } catch (org.json.JSONException problem) { render(); toast("视频信息无效，请重新打开"); }
             });
         });
@@ -1023,13 +1048,15 @@ public final class MainActivity extends Activity {
         int start = cached == null ? 0 : driveStart;
         int request = ++driveRequest;
         autoplayPending = true; driveLoading = true; driveError = ""; render();
-        findNextDriveVideo(driveCourse, path, file.optString("fsId"), false, start, cached, request);
+        MouseNavigationService.setPlaybackActive(true);
+        findNextDriveVideo(driveCourse, path, completed, false, start, cached, request);
         return true;
     }
 
-    private void findNextDriveVideo(final JSONObject course, final String path, final String completedId,
+    private void findNextDriveVideo(final JSONObject course, final String path, final JSONObject completed,
                                    final boolean passedCurrent, final int start, final JSONObject cached, final int request) {
         driveWorker.execute(() -> {
+            String completedId = completed.optJSONObject("baidu").optString("fsId");
             JSONObject result = null, next = null;
             boolean passed = passedCurrent;
             String error = "";
@@ -1055,12 +1082,15 @@ public final class MainActivity extends Activity {
             handler.post(() -> {
                 if (request != driveRequest || isFinishing() || driveCourse != course || !autoplayPending) return;
                 if (!foreground || !store.canWatch(child)) {
+                    if (foreground && waitForRest(completed, course, true)) return;
                     autoplayPending = false; driveLoading = false; render();
+                    MouseNavigationService.setPlaybackActive(false);
                     if (foreground) toast(store.blockedReason(child));
                     return;
                 }
                 if (!driveCourseAvailable()) { exitDrive(); toast("家长更新了课程，请从首页重新打开"); return; }
                 if (!message.isEmpty()) {
+                    MouseNavigationService.setPlaybackActive(false);
                     autoplayPending = false; driveLoading = false; driveError = message; render(); toast("自动连播已停止，请检查网络后重试"); return;
                 }
                 driveListing = listing; driveStart = start;
@@ -1069,9 +1099,10 @@ public final class MainActivity extends Activity {
                     android.util.Log.i("GuoranTV", "自动连播：打开同目录下一集");
                     playDriveFile(selected);
                 } else if (listing.optBoolean("hasMore") && listing.optJSONArray("entries").length() > 0) {
-                    findNextDriveVideo(course, path, completedId, foundCurrent, start + 100, null, request);
+                    findNextDriveVideo(course, path, completed, foundCurrent, start + 100, null, request);
                 } else {
                     autoplayPending = false; driveLoading = false; render();
+                    MouseNavigationService.setPlaybackActive(false);
                     toast(foundCurrent ? "这个文件夹已经看完啦" : "视频列表已变化，请重新选择视频");
                 }
             });
@@ -1086,6 +1117,7 @@ public final class MainActivity extends Activity {
     }
 
     private void exitDrive() {
+        stopVideo();
         driveRequest++; driveCourse = null; driveListing = null; driveLoading = false; autoplayPending = false; driveFocusTag = "";
         baidu.closeStreams(); page = "home"; render();
     }
@@ -1293,6 +1325,10 @@ public final class MainActivity extends Activity {
     }
 
     private void playVideo(final JSONObject resource, final JSONObject course) {
+        playVideo(resource, course, -1);
+    }
+
+    private void playVideo(final JSONObject resource, final JSONObject course, final int resumePosition) {
         stopVideo();
         playingCourse = course;
         playingResource = resource;
@@ -1370,10 +1406,14 @@ public final class MainActivity extends Activity {
         final VideoView target = video;
         target.setOnPreparedListener(mp -> {
             if (video != target) return;
-            if (!store.canWatch(child)) { leavePlayer(); toast(store.blockedReason(child)); return; }
+            if (!store.canWatch(child)) {
+                if (!waitForRest(resource, course, false)) { leavePlayer(); toast(store.blockedReason(child)); }
+                return;
+            }
             prepared = true;
-            int position = playback.getInt("position-" + child + "-" + playingId, 0);
-            if (position > 0 && position < target.getDuration() - 5000) target.seekTo(position);
+            int position = resumePosition >= 0 ? Math.min(resumePosition, Math.max(0, target.getDuration() - 1))
+                    : playback.getInt("position-" + child + "-" + playingId, 0);
+            if (position > 0 && (resumePosition >= 0 || position < target.getDuration() - 5000)) target.seekTo(position);
             // 此回调早于 VideoView 内部的 Surface 尺寸协调，不能在这里提前启动解码器。
             // setVideoURI 后预设的播放目标会由 VideoView 在 Surface 就绪时自动执行。
             lastProbe = SystemClock.elapsedRealtime(); lastPosition = position;
@@ -1402,11 +1442,15 @@ public final class MainActivity extends Activity {
             if (video != target) return;
             probePlayback(true);
             JSONObject completed = playingResource;
+            JSONObject courseAtEnd = playingCourse;
             String key = "position-" + child + "-" + playingId;
             stopVideo();
             playback.edit().remove(key).apply();
             page = driveCourse == null ? "home" : "drive";
-            if (!store.canWatch(child)) { render(); toast(store.blockedReason(child)); return; }
+            if (!store.canWatch(child)) {
+                if (!waitForRest(completed, courseAtEnd, true)) { render(); toast(store.blockedReason(child)); }
+                return;
+            }
             if (continueDrivePlayback(completed)) return;
             render(); toast("这段视频看完啦");
         });
@@ -1541,11 +1585,12 @@ public final class MainActivity extends Activity {
 
     private void stopVideo(boolean closeStream) {
         MouseNavigationService.setPlaybackActive(false);
+        restCourse = null; restResource = null; restCountdown = null; restPosition = 0; restCompleted = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (video == null) return;
         probePlayback(true);
         VideoView old = video; video = null;
         try { old.stopPlayback(); } catch (RuntimeException ignored) { }
-        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prepared = false; buffering = false; lastWasPlaying = false;
         lastProbe = 0; lastPosition = 0; pendingMillis = 0;
         playingId = ""; playingUrl = ""; playingCourse = null; playingResource = null;
@@ -1557,18 +1602,83 @@ public final class MainActivity extends Activity {
 
     private void checkCurrentResource() {
         if (playingCourse == null) return;
-        if ("localVideo".equals(playingCourse.optString("kind"))) return;
-        if (DRIVE_ROOT_ID.equals(playingCourse.optString("id"))) {
-            if (driveCourseAvailable()) return;
-            leavePlayer(); toast("网盘连接已更新，请重新打开目录"); return;
-        }
-        try {
-            JSONObject current = store.resource(child, playingCourse.optString("id"));
-            if (current.optBoolean("pinned") && current.optString("kind").equals(playingCourse.optString("kind"))
-                    && current.optString("url").equals(playingCourse.optString("url"))
-                    && String.valueOf(current.optJSONObject("baidu")).equals(String.valueOf(playingCourse.optJSONObject("baidu")))) return;
-        } catch (IllegalArgumentException ignored) { }
+        if (playbackCourseAvailable(playingCourse)) return;
         leavePlayer(); toast("家长更新了这份资源，请重新打开");
+    }
+
+    private boolean playbackCourseAvailable(JSONObject course) {
+        if (course == null) return false;
+        if ("localVideo".equals(course.optString("kind"))) return true;
+        if (DRIVE_ROOT_ID.equals(course.optString("id"))) return driveCourseAvailable();
+        try {
+            JSONObject current = store.resource(child, course.optString("id"));
+            return current.optBoolean("pinned") && current.optString("kind").equals(course.optString("kind"))
+                    && current.optString("url").equals(course.optString("url"))
+                    && String.valueOf(current.optJSONObject("baidu")).equals(String.valueOf(course.optJSONObject("baidu")));
+        } catch (IllegalArgumentException ignored) { }
+        return false;
+    }
+
+    private boolean waitForRest(JSONObject resource, JSONObject course, boolean completed) {
+        if (!foreground || resource == null || course == null || (video != null && userPaused)
+                || !"rest".equals(store.watchStatus().optString("blockedBy"))) return false;
+        JSONObject binding = course.optJSONObject("baidu");
+        if (completed && (binding == null || !binding.optBoolean("isDir"))) return false;
+        String key = "position-" + child + "-" + resource.optString("id");
+        stopVideo();
+        driveRequest++; driveLoading = false; autoplayPending = false;
+        baidu.closeStreams();
+        restCourse = course; restResource = resource; restCompleted = completed;
+        restPosition = completed ? 0 : playback.getInt(key, 0);
+        page = "rest";
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        MouseNavigationService.setPlaybackActive(true);
+        render();
+        return true;
+    }
+
+    private void renderRest() {
+        palette();
+        root = new FrameLayout(this); root.setBackgroundColor(background);
+        LinearLayout panel = column(); panel.setGravity(Gravity.CENTER); panel.setPadding(s(48), s(30), s(48), s(30));
+        panel.addView(text("让眼睛休息一会儿", 38, ink, true)); gap(panel, 24);
+        restCountdown = text("", 27, accent, true); panel.addView(restCountdown); gap(panel, 20);
+        TextView title = text(restResource.optString("title"), 21, ink, false);
+        title.setSingleLine(true); title.setEllipsize(TextUtils.TruncateAt.END); panel.addView(title); gap(panel, 12);
+        panel.addView(text(restCompleted ? "休息结束后自动播放同目录下一集" : "休息结束后从暂停处自动继续播放", 19, muted, false)); gap(panel, 28);
+        Button cancel = button("返回片单，取消续播", "rest-cancel", true, this::leavePlayer);
+        panel.addView(cancel); gap(panel, 14);
+        panel.addView(button("家长管理", "rest-parent", false, this::pairing));
+        root.addView(panel, new FrameLayout.LayoutParams(-1, -1)); setContentView(root);
+        cancel.requestFocus();
+        updateRestCountdown(store.watchStatus());
+    }
+
+    private void updateRestCountdown(JSONObject status) {
+        long remaining = status.optLong("restRemaining");
+        if (restCountdown != null) restCountdown.setText(String.format(Locale.US, "%d:%02d 后继续播放", remaining / 60, remaining % 60));
+    }
+
+    private void updateRestPlayback() {
+        PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+        if (!foreground || power == null || !power.isInteractive()) { leavePlayer(); return; }
+        if (!playbackCourseAvailable(restCourse)) { leavePlayer(); toast("家长更新了这份资源，请重新打开"); return; }
+        JSONObject status = store.watchStatus();
+        if ("rest".equals(status.optString("blockedBy"))) { updateRestCountdown(status); return; }
+        if (!status.optString("blockedReason").isEmpty()) { leavePlayer(); toast(status.optString("blockedReason")); return; }
+        if ((pairingDialog != null && pairingDialog.isShowing()) || (parentToolsDialog != null && parentToolsDialog.isShowing())
+                || (systemSettingsDialog != null && systemSettingsDialog.isShowing())) return;
+        JSONObject resource = restResource, course = restCourse;
+        int position = restPosition;
+        boolean completed = restCompleted;
+        stopVideo(); page = driveCourse == null ? "home" : "drive";
+        if (completed) {
+            if (!continueDrivePlayback(resource)) render();
+        } else if ("baiduDrive".equals(course.optString("kind"))) {
+            autoplayPending = true;
+            MouseNavigationService.setPlaybackActive(true);
+            playDriveFile(resource.optJSONObject("baidu"), position);
+        } else playVideo(resource, course, position);
     }
 
     private void leavePlayer() { stopVideo(); page = driveCourse == null ? "home" : "drive"; render(); }
@@ -1602,7 +1712,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (video != null) { leavePlayer(); return; }
+        if (video != null || restResource != null) { leavePlayer(); return; }
         if ("drive".equals(page)) { backDrive(); return; }
         // 默认桌面返回键留在家庭首页，不跳回已被替换的系统桌面。
         toast("已在果然 TV 桌面");

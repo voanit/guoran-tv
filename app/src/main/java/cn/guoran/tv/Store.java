@@ -188,7 +188,7 @@ public final class Store {
         }
         if (!data.has("displayName")) data.put("displayName", "果然 TV");
         if (!data.has("watch")) data.put("watch", object("dailyLimit", 0, "startTime", "00:00", "endTime", "00:00",
-                "sessionLimit", 60, "breakMinutes", 10, "usedSeconds", 0, "sessionSeconds", 0,
+                "sessionLimit", 0, "breakMinutes", 10, "usedSeconds", 0, "sessionSeconds", 0,
                 "usageDate", today(), "restUntil", 0L, "idleSince", 0L, "overrideUntil", 0L, "extraSeconds", 0, "paused", false));
         if (data.optInt("schemaVersion") < 5) { data.put("schemaVersion", 5); persist(); }
     }
@@ -363,18 +363,29 @@ public final class Store {
     public synchronized boolean canWatch(String child) { return blockedReason(child).isEmpty(); }
 
     public synchronized String blockedReason(String child) {
+        String block = watchBlock();
+        if (block.equals("paused")) return "家长暂停了观看，先休息一下吧。";
+        if (block.equals("daily")) return "今天的电视时间到啦，明天再继续。";
+        if (block.equals("schedule")) {
+            JSONObject watch = data.optJSONObject("watch");
+            return "现在是休息时间，可用时段为 " + watch.optString("startTime") + "–" + watch.optString("endTime") + "。";
+        }
+        return block.equals("rest") ? "连续使用时间到啦，休息一下眼睛。" : "";
+    }
+
+    private String watchBlock() {
         resetWatchDay(); JSONObject p = data.optJSONObject("watch");
         long now = System.currentTimeMillis();
         if (p.optLong("overrideUntil") > now) return "";
-        if (p.optBoolean("paused")) return "家长暂停了观看，先休息一下吧。";
+        if (p.optBoolean("paused")) return "paused";
         if (p.optInt("dailyLimit") > 0 && p.optInt("usedSeconds") >= p.optInt("dailyLimit") * 60 + p.optInt("extraSeconds"))
-            return "今天的电视时间到啦，明天再继续。";
+            return "daily";
         String current = new SimpleDateFormat("HH:mm", Locale.US).format(new Date());
         String start = p.optString("startTime"), end = p.optString("endTime");
         boolean inWindow = start.equals(end) || (start.compareTo(end) < 0 ? current.compareTo(start) >= 0 && current.compareTo(end) < 0
                 : current.compareTo(start) >= 0 || current.compareTo(end) < 0);
-        if (!inWindow) return "现在是休息时间，可用时段为 " + start + "–" + end + "。";
-        return p.optLong("restUntil") > now ? "连续使用时间到啦，休息一下眼睛。" : "";
+        if (!inWindow) return "schedule";
+        return p.optInt("sessionLimit") > 0 && p.optLong("restUntil") > now ? "rest" : "";
     }
 
     private void resetWatchDay() {
@@ -390,7 +401,8 @@ public final class Store {
 
     public synchronized JSONObject watchStatus() {
         resetWatchDay(); JSONObject result = copy(data.optJSONObject("watch"));
-        try { result.put("blockedReason", blockedReason("")).put("restRemaining", Math.max(0, (result.optLong("restUntil") - System.currentTimeMillis() + 999) / 1000)); }
+        try { result.put("blockedReason", blockedReason("")).put("blockedBy", watchBlock())
+                .put("restRemaining", result.optInt("sessionLimit") == 0 ? 0 : Math.max(0, (result.optLong("restUntil") - System.currentTimeMillis() + 999) / 1000)); }
         catch (JSONException error) { throw new IllegalStateException(error); }
         return result;
     }
@@ -408,7 +420,7 @@ public final class Store {
                     Object supplied = input.get(key);
                     if (!(supplied instanceof Number) || ((Number) supplied).doubleValue() != ((Number) supplied).intValue())
                         throw new IllegalArgumentException("时长须为整数分钟");
-                    int value = input.getInt(key), minimum = key.equals("dailyLimit") ? 0 : 1;
+                    int value = input.getInt(key), minimum = key.equals("breakMinutes") ? 1 : 0;
                     if (value < minimum || value > (key.equals("dailyLimit") ? 1440 : 180)) throw new IllegalArgumentException("时长超出可配置范围");
                     watch.put(key, value);
                 }
@@ -421,6 +433,7 @@ public final class Store {
                     // 手机重新暂停时立即收回临时解锁，避免孩子还能继续使用十分钟。
                     if (paused) watch.put("overrideUntil", 0L);
                 }
+                if (watch.optInt("sessionLimit") == 0) watch.put("restUntil", 0L).put("sessionSeconds", 0);
             }
             data.put("displayName", name).put("watch", watch); changed();
         } catch (JSONException error) { throw new IllegalArgumentException("盒子设置字段无效"); }
@@ -440,8 +453,8 @@ public final class Store {
                 p.put("idleSince", 0L);
                 if (blockedReason("").isEmpty() && seconds > 0 && seconds <= 5) {
                     p.put("usedSeconds", Math.min(86400, p.optInt("usedSeconds") + seconds));
-                    p.put("sessionSeconds", p.optInt("sessionSeconds") + seconds);
-                    if (p.optInt("sessionSeconds") >= p.optInt("sessionLimit") * 60 && p.optLong("restUntil") == 0
+                    p.put("sessionSeconds", p.optInt("sessionLimit") == 0 ? 0 : Math.min(86400, p.optInt("sessionSeconds") + seconds));
+                    if (p.optInt("sessionLimit") > 0 && p.optInt("sessionSeconds") >= p.optInt("sessionLimit") * 60 && p.optLong("restUntil") == 0
                             && p.optLong("overrideUntil") <= now) p.put("restUntil", now + p.optInt("breakMinutes") * 60000L);
                 }
             }

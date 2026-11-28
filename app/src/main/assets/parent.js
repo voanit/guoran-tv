@@ -230,8 +230,8 @@
     $('usage-fill').style.width = percent + '%';
     $('usage-meter').setAttribute('aria-valuenow', String(percent));
     $('usage-meter').setAttribute('aria-valuetext', '全盒子已用 ' + Math.floor(used / 60) + ' 分钟');
-    $('usage-caption').textContent = '连续使用 ' + p.sessionLimit + ' 分钟 / 休息 ' + p.breakMinutes + ' 分钟 · ' + (p.startTime === p.endTime ? '全天可用' : p.startTime + '–' + p.endTime);
-    $('watch-state').textContent = p.blockedReason ? (p.restRemaining > 0 ? '休息中 ' + Math.ceil(p.restRemaining / 60) + ' 分钟' : '已暂停使用') : '按安排使用';
+    $('usage-caption').textContent = (p.sessionLimit === 0 ? '连续使用不限时，不强制休息' : '连续使用 ' + p.sessionLimit + ' 分钟 / 休息 ' + p.breakMinutes + ' 分钟') + ' · ' + (p.startTime === p.endTime ? '全天可用' : p.startTime + '–' + p.endTime);
+    $('watch-state').textContent = p.blockedReason ? (p.blockedBy === 'rest' ? '休息中 ' + Math.ceil(p.restRemaining / 60) + ' 分钟' : '已暂停使用') : (p.dailyLimit === 0 && p.sessionLimit === 0 && p.startTime === p.endTime ? '不限时' : '按安排使用');
     $('watch-state').classList.toggle('paused', !!p.blockedReason);
     $('pause-watch').textContent = p.paused ? '恢复使用' : '暂停整个盒子';
     $('watch-child-caption').textContent = '整个盒子共用';
@@ -662,8 +662,8 @@
     event.preventDefault();
     var watch = { dailyLimit: Number($('daily-limit').value), sessionLimit: Number($('session-limit').value), breakMinutes: Number($('break-minutes').value),
       startTime: $('start-time').value, endTime: $('end-time').value };
-    if (!Number.isInteger(watch.dailyLimit) || watch.dailyLimit < 0 || watch.dailyLimit > 1440 || !Number.isInteger(watch.sessionLimit) || watch.sessionLimit < 1 || watch.sessionLimit > 180 || !Number.isInteger(watch.breakMinutes) || watch.breakMinutes < 1 || watch.breakMinutes > 180) {
-      $('watch-error').textContent = '每日总量请填 0–1440 分钟，连续使用和休息请填 1–180 分钟。'; return;
+    if (!Number.isInteger(watch.dailyLimit) || watch.dailyLimit < 0 || watch.dailyLimit > 1440 || !Number.isInteger(watch.sessionLimit) || watch.sessionLimit < 0 || watch.sessionLimit > 180 || !Number.isInteger(watch.breakMinutes) || watch.breakMinutes < 1 || watch.breakMinutes > 180) {
+      $('watch-error').textContent = '每日总量请填 0–1440 分钟，连续使用请填 0–180 分钟（0 表示不限），休息请填 1–180 分钟。'; return;
     }
     mutate(function () { return api('/api/box', 'POST', { watch: watch }); }, '已保存整个盒子的观看安排。', function () { watchDirty = false; }, 'watch-error');
   });
